@@ -242,8 +242,8 @@ fi
 # 7. Tune NIC interrupt coalescing, GRO/LRO, EEE, NAPI soft-poll, PM, and IRQ affinity.
 if [[ -n "$IFACE" && -d "/sys/class/net/$IFACE" ]]; then
     save_and_write_sysfs "/sys/class/net/${IFACE}/device/power/control" "on"
-    save_and_write_sysfs "/sys/class/net/${IFACE}/napi_defer_hard_irqs" "2"
-    save_and_write_sysfs "/sys/class/net/${IFACE}/gro_flush_timeout" "10000"
+    save_and_write_sysfs "/sys/class/net/${IFACE}/napi_defer_hard_irqs" "0"
+    save_and_write_sysfs "/sys/class/net/${IFACE}/gro_flush_timeout" "0"
 
     if command -v ethtool >/dev/null 2>&1; then
         # Save & disable GRO / LRO

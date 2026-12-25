@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 namespace {
+// Возвращает ближайшую степень двойки, не меньшую заданного числа v.
 size_t next_pow2(size_t v) noexcept {
     size_t p = 1;
     while (p < v) p <<= 1U;
@@ -20,10 +21,12 @@ size_t next_pow2(size_t v) noexcept {
 }
 } // namespace
 
+// Гарантирует закрытие сокета и освобождение ресурсов при удалении объекта.
 RawSocket::~RawSocket() {
     close_socket();
 }
 
+// Освобождает mmap-область кольца приема и закрывает дескрипторы epoll и сокета.
 void RawSocket::close_socket() noexcept {
     if (rx_ring_ != nullptr && rx_ring_bytes_ > 0) {
         (void)::munmap(rx_ring_, rx_ring_bytes_);
@@ -42,6 +45,7 @@ void RawSocket::close_socket() noexcept {
     if_index_ = -1;
 }
 
+// Создает RAW-сокет L2, применяет низколатентные опции, привязывает интерфейс и RX_RING.
 bool RawSocket::init(const AppConfig& cfg, std::string& error_msg) {
     close_socket();
     use_mmsg_ = cfg.use_mmsg;
@@ -149,6 +153,7 @@ bool RawSocket::init(const AppConfig& cfg, std::string& error_msg) {
     return true;
 }
 
+// Заранее собирает Ethernet-кадры всех фрагментов сообщения в выровненном буфере.
 void RawSocket::prepare_tx_frames(uint32_t node_id,
                                   const std::vector<uint8_t>& data,
                                   uint16_t max_frag_payload,
@@ -205,6 +210,7 @@ void RawSocket::prepare_tx_frames(uint32_t node_id,
     }
 }
 
+// Формирует 60-байтный Ethernet-кадр служебного пакета и отправляет его в сеть.
 bool RawSocket::send_packet(const uint8_t* proto_data, size_t proto_len) noexcept {
     if (sock_fd_ < 0 || proto_data == nullptr) return false;
     if (kEthHeaderSize + proto_len > small_tx_buf_.size()) return false;
@@ -229,6 +235,7 @@ bool RawSocket::send_packet(const uint8_t* proto_data, size_t proto_len) noexcep
     return false;
 }
 
+// Проверяет готовность кадра в кольце или блокируется в epoll_wait на время timeout_ms.
 bool RawSocket::wait_readable(int timeout_ms) noexcept {
     if (rx_ring_enabled_) {
         uint8_t* base = rx_ring_ + rx_ring_idx_ * rx_frame_size_;
@@ -246,6 +253,7 @@ bool RawSocket::wait_readable(int timeout_ms) noexcept {
     }
 }
 
+// Находит сетевой адаптер по имени или IP, получает его ifindex и MAC-адрес через ioctl.
 bool RawSocket::resolve_interface(const AppConfig& cfg, std::string& error_msg) {
     if (!parse_mac_bytes(cfg.dst_mac, dst_mac_)) {
         error_msg = "Invalid dst_mac: " + cfg.dst_mac;
@@ -320,6 +328,7 @@ bool RawSocket::resolve_interface(const AppConfig& cfg, std::string& error_msg) 
     return true;
 }
 
+// Настраивает кольцо TPACKET_V2 в ядре, выполняет mmap и прогревает все его страницы в ОЗУ.
 void RawSocket::setup_rx_ring() noexcept {
     int ver = TPACKET_V2;
     if (::setsockopt(sock_fd_, SOL_PACKET, PACKET_VERSION, &ver, sizeof(ver)) < 0) {
@@ -381,6 +390,7 @@ void RawSocket::setup_rx_ring() noexcept {
     (void)sink;
 }
 
+// Инициализирует структуры mmsghdr и iovec для резервного чтения через recvmmsg.
 void RawSocket::init_fallback_rx_buffers() {
     fallback_stride_ = (max_frame_bytes_ + 63U) & ~size_t(63U);
     fallback_slab_.assign(fallback_stride_ * kMaxMmsgBatch, 0);

@@ -14,10 +14,12 @@ namespace {
 
 std::atomic<bool> g_running{true};
 
+// Обрабатывает сигналы SIGINT/SIGTERM, переводя флаг работы программы в false.
 void signal_handler(int) {
     g_running.store(false, std::memory_order_relaxed);
 }
 
+// Блокирует память в ОЗУ, привязывает главный поток к ядру CPU и включает SCHED_FIFO.
 void apply_realtime_settings(const AppConfig& cfg) {
     if (cfg.lock_memory && ::mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         std::cerr << "[WARN] mlockall failed: " << std::strerror(errno) << "\n";
@@ -49,6 +51,7 @@ void apply_realtime_settings(const AppConfig& cfg) {
     }
 }
 
+// Выводит краткую справку по поддерживаемым аргументам командной строки.
 void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n"
               << "Options:\n"
@@ -65,6 +68,7 @@ void print_usage(const char* prog) {
 
 } // namespace
 
+// Точка входа: загружает конфигурацию, инициализирует обмен, включает RT-режим и запускает цикл.
 int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -88,7 +92,7 @@ int main(int argc, char* argv[]) {
     print_config(cfg);
 
     ExchangeLoop loop(cfg);
-    // Spawn AsyncCsvWriter & allocate mmap rings BEFORE pinning/SCHED_FIFO on main thread.
+    // Запускаем поток CSV и mmap-кольцо ДО привязки главного потока к RT-ядру и SCHED_FIFO.
     if (!loop.init()) {
         return 1;
     }

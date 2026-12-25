@@ -3,7 +3,6 @@
 #include "telemetry.hpp"
 
 #include <cassert>
-#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -11,6 +10,7 @@
 #include <string>
 #include <vector>
 
+// Проверяет парсинг config.ini, валидацию ошибок, --args-file и флаг --crash-test.
 static void test_config() {
     AppConfig cfg;
     std::string err;
@@ -23,7 +23,7 @@ static void test_config() {
     assert(cfg.use_rx_ring == true);
     assert(cfg.num_cycles == 10000);
     assert(cfg.payload_size == 2048);
-    assert(cfg.max_fragment_payload == 1400);
+    assert(cfg.max_fragment_payload == 512);
     assert(cfg.cycle_timeout_us == 200);
     assert(cfg.cycle_period_us == 1000);
     assert(cfg.busy_poll_us == 50);
@@ -77,6 +77,7 @@ static void test_config() {
     std::cout << "[PASS] test_config\n";
 }
 
+// Проверяет фрагментацию, двухслотовую сборку и инвариантность пофрагментной свертки digest().
 static void test_protocol_and_fragmentation() {
     std::vector<uint8_t> payload(2048);
     for (size_t i = 0; i < payload.size(); ++i) {
@@ -84,54 +85,71 @@ static void test_protocol_and_fragmentation() {
     }
 
     std::vector<std::vector<uint8_t>> packets;
-    fragment_payload(2, 42, payload.data(), static_cast<uint32_t>(payload.size()), 1400, packets);
-    assert(packets.size() == 2);
+    fragment_payload(2, 42, payload.data(), static_cast<uint32_t>(payload.size()), 512, packets);
+    assert(packets.size() == 4);
 
-    ReassemblyBuffer reasm(2048, 1400);
+    ReassemblyBuffer reasm(2048, 512);
     reasm.prepare_peer(2);
     reasm.prepare_peer(3);
 
+    proto::PacketHeader h3;
+    assert(proto::decode_data_header_fast(packets[3].data(), packets[3].size(), h3));
+    assert(h3.node_id == 2 && h3.cycle_id == 42 && h3.frag_index == 3 && h3.frag_count == 4);
+
+    proto::PacketHeader hb_header{};
+    hb_header.type = static_cast<uint8_t>(proto::PacketType::HEARTBEAT);
+    hb_header.node_id = 2;
+    hb_header.flags = static_cast<uint16_t>(proto::NodeState::DONE);
+    hb_header.timestamp_ns = 123456789012345ULL;
+    uint8_t encoded_header[proto::kHeaderSize]{};
+    proto::encode_header(hb_header, encoded_header);
+    proto::PacketHeader decoded_hb{};
+    assert(proto::decode_header(encoded_header, sizeof(encoded_header), decoded_hb));
+    assert(!proto::decode_data_header_fast(encoded_header, sizeof(encoded_header), decoded_hb));
+    assert(decoded_hb.timestamp_ns == hb_header.timestamp_ns);
+
+    // Out-of-order + duplicate rejection (feed 3, 3, 1)
+    assert(!reasm.feed_fragment(h3, packets[3].data() + proto::kHeaderSize, 42));
+    assert(!reasm.feed_fragment(h3, packets[3].data() + proto::kHeaderSize, 42));
     proto::PacketHeader h1;
     assert(proto::decode_data_header_fast(packets[1].data(), packets[1].size(), h1));
-    assert(h1.node_id == 2 && h1.cycle_id == 42 && h1.frag_index == 1 && h1.frag_count == 2);
-
-    proto::PacketHeader timestamp_header{};
-    timestamp_header.type = static_cast<uint8_t>(proto::PacketType::HEARTBEAT);
-    timestamp_header.node_id = 2;
-    timestamp_header.flags = static_cast<uint16_t>(proto::NodeState::SYNCED);
-    timestamp_header.timestamp_ns = 123456789012345ULL;
-    uint8_t encoded_header[proto::kHeaderSize]{};
-    proto::encode_header(timestamp_header, encoded_header);
-    proto::PacketHeader decoded_timestamp{};
-    assert(proto::decode_header(encoded_header, sizeof(encoded_header), decoded_timestamp));
-    assert(!proto::decode_data_header_fast(encoded_header, sizeof(encoded_header), decoded_timestamp));
-    assert(decoded_timestamp.timestamp_ns == timestamp_header.timestamp_ns);
-
-    // Out-of-order + duplicate rejection
-    assert(!reasm.feed_fragment(h1, packets[1].data() + proto::kHeaderSize, 42));
     assert(!reasm.feed_fragment(h1, packets[1].data() + proto::kHeaderSize, 42));
 
-    // Early arrival of next cycle (cycle 43) before cycle 42 completes!
+    // Early arrival of next cycle (cycle 43) in order 0,1,2,3 before cycle 42 completes!
     std::vector<std::vector<uint8_t>> next_packets;
-    fragment_payload(2, 43, payload.data(), static_cast<uint32_t>(payload.size()), 1400, next_packets);
-    proto::PacketHeader n0, n1;
-    assert(proto::decode_data_header_fast(next_packets[0].data(), next_packets[0].size(), n0));
-    assert(proto::decode_data_header_fast(next_packets[1].data(), next_packets[1].size(), n1));
-    assert(!reasm.feed_fast(2, 43, n0.frag_index, n0.payload_len,
-                            next_packets[0].data() + proto::kHeaderSize, 42));
-    assert(reasm.feed_fast(2, 43, n1.frag_index, n1.payload_len,
-                           next_packets[1].data() + proto::kHeaderSize, 42));
+    fragment_payload(2, 43, payload.data(), static_cast<uint32_t>(payload.size()), 512, next_packets);
+    for (size_t idx = 0; idx < 4; ++idx) {
+        proto::PacketHeader nh;
+        assert(proto::decode_data_header_fast(next_packets[idx].data(), next_packets[idx].size(), nh));
+        const bool done = reasm.feed_fast(2, 43, nh.frag_index, nh.payload_len,
+                                          next_packets[idx].data() + proto::kHeaderSize, 42);
+        assert(done == (idx == 3));
+    }
     assert(reasm.is_complete(2, 43));
     assert(!reasm.is_complete(2, 42));
 
-    // Now finish cycle 42 without disturbing cycle 43
-    proto::PacketHeader h0;
+    // Finish cycle 42 out-of-order (feed 2, then 0) without disturbing cycle 43
+    proto::PacketHeader h2, h0;
+    assert(proto::decode_data_header_fast(packets[2].data(), packets[2].size(), h2));
+    assert(!reasm.feed_fragment(h2, packets[2].data() + proto::kHeaderSize, 42));
     assert(proto::decode_data_header_fast(packets[0].data(), packets[0].size(), h0));
     assert(reasm.feed_fragment(h0, packets[0].data() + proto::kHeaderSize, 42));
     assert(reasm.is_complete(2, 42));
     assert(reasm.is_complete(2, 43));
     assert(std::vector<uint8_t>(reasm.data(2, 42), reasm.data(2, 42) + reasm.size(2, 42)) == payload);
     assert(std::vector<uint8_t>(reasm.data(2, 43), reasm.data(2, 43) + reasm.size(2, 43)) == payload);
+
+    // Verify commutative on-the-fly digest matches in-order reassembly for the same cycle
+    ReassemblyBuffer inorder_reasm(2048, 512);
+    inorder_reasm.prepare_peer(2);
+    for (size_t idx = 0; idx < 4; ++idx) {
+        proto::PacketHeader ih;
+        assert(proto::decode_data_header_fast(packets[idx].data(), packets[idx].size(), ih));
+        (void)inorder_reasm.feed_fast(2, 42, ih.frag_index, ih.payload_len,
+                                      packets[idx].data() + proto::kHeaderSize, 42);
+    }
+    assert(reasm.digest(2, 42) != 0ULL);
+    assert(reasm.digest(2, 42) == inorder_reasm.digest(2, 42));
 
     // >64 fragments fallback path
     std::vector<uint8_t> large_payload(8000, 0x5A);
@@ -148,14 +166,12 @@ static void test_protocol_and_fragmentation() {
         assert(done == (i + 1 == packets.size()));
     }
     assert(large_reasm.is_complete(3, 10));
+    assert(large_reasm.digest(3, 10) != 0ULL);
 
     assert(process_received_data_stub(2, 42, nullptr, 10) == 0ULL);
     assert(process_received_data_stub(2, 42, reasm.data(2, 42), 0) == 0ULL);
     const uint64_t digest1 = process_received_data_stub(
         2, 42, reasm.data(2, 42), reasm.size(2, 42));
-    const uint64_t digest2 = process_received_data_stub(
-        2, 42, reasm.data(2, 42), reasm.size(2, 42));
-    assert(digest1 == digest2 && digest1 != 0ULL);
     std::vector<uint8_t> modified = payload;
     modified.back() ^= 0x01U;
     assert(process_received_data_stub(2, 42, modified.data(),
@@ -164,6 +180,7 @@ static void test_protocol_and_fragmentation() {
     std::cout << "[PASS] test_protocol_and_fragmentation\n";
 }
 
+// Проверяет обнаружение соседей, переходы состояний барьера и отключение по таймауту.
 static void test_neighbor_discovery() {
     using Clock = NeighborDiscovery::Clock;
     int connects = 0;
@@ -200,71 +217,83 @@ static void test_neighbor_discovery() {
     assert(connects == 3);
     assert(disc.active_count() == 2);
 
-    NeighborDiscovery sync_disc(10, 2, 500);
-    sync_disc.on_packet(11, proto::NodeState::SYNCED, t0);
-    assert(sync_disc.all_expected_synchronized());
-    sync_disc.on_packet(11, proto::NodeState::RUNNING, t0 + std::chrono::milliseconds(10));
-    assert(sync_disc.all_expected_synchronized());
-
     std::cout << "[PASS] test_neighbor_discovery\n";
 }
 
-static void test_clock_sync_servo() {
-    std::mt19937 rng(42);
-    constexpr int64_t kOneWayNs = 20000;   // 20 us wire+NIC one-way delay
-    constexpr int64_t kPeriodNs = 1000000; // 1000 us period
+// Моделирует 50 циклов последовательной эстафеты трех узлов (1 -> 2 -> 3 -> 1).
+static void test_sequential_relay_pipeline() {
+    // Simulates 3-node sequential relay: Node 1 -> Node 2 -> Node 3 -> Node 1 across 50 cycles.
+    constexpr uint32_t kPayloadSize = 2048;
+    constexpr uint16_t kStride = 512;
 
-    // Case 1: Peer starts 45 us EARLY and has a +35 ppm faster crystal (+35 ns/ms)
-    // plus random switch queueing spikes up to +40 us.
-    {
-        ClockSyncServo servo;
-        servo.reset(kOneWayNs);
-        double true_peer_early_ns = 45000.0; // Peer wakes 45 us before coordinator
-        for (int cycle = 0; cycle < 10000; ++cycle) {
-            const int64_t coord_lateness_ns = static_cast<int64_t>(rng() % 800);
-            // Occasional switch burst delay (70% clean 0..1 us, 30% 5..40 us spike)
-            const int64_t switch_queue_ns = (rng() % 10 < 7)
-                ? static_cast<int64_t>(rng() % 1000)
-                : static_cast<int64_t>(5000 + (rng() % 35000));
-            const int64_t rx_minus_sched = static_cast<int64_t>(std::llround(true_peer_early_ns)) +
-                                           coord_lateness_ns + kOneWayNs + switch_queue_ns;
-            const int64_t adj_ns = servo.observe_and_adjust(rx_minus_sched, coord_lateness_ns);
-            // Adding +adj_ns delays peer's next release (reducing early offset), while fast crystal adds +35 ns.
-            true_peer_early_ns += 35.0 - static_cast<double>(adj_ns);
-            if (cycle > 100) {
-                assert(std::fabs(true_peer_early_ns) < 2500.0); // Locked within +/- 2.5 us!
+    ReassemblyBuffer r1(kPayloadSize, kStride);
+    ReassemblyBuffer r2(kPayloadSize, kStride);
+    ReassemblyBuffer r3(kPayloadSize, kStride);
+    r1.prepare_peer(2); r1.prepare_peer(3);
+    r2.prepare_peer(1); r2.prepare_peer(3);
+    r3.prepare_peer(1); r3.prepare_peer(2);
+
+    std::vector<uint8_t> p1(kPayloadSize, 0x11);
+    std::vector<uint8_t> p2(kPayloadSize, 0x22);
+    std::vector<uint8_t> p3(kPayloadSize, 0x33);
+
+    for (uint32_t cycle = 1; cycle <= 50; ++cycle) {
+        std::vector<std::vector<uint8_t>> f1, f2, f3;
+        fragment_payload(1, cycle, p1.data(), kPayloadSize, kStride, f1);
+        fragment_payload(2, cycle, p2.data(), kPayloadSize, kStride, f2);
+        fragment_payload(3, cycle, p3.data(), kPayloadSize, kStride, f3);
+
+        // Hop 1: Node 1 broadcasts to Node 2 and Node 3
+        bool n2_ready_to_tx = false;
+        for (const auto& pkt : f1) {
+            proto::PacketHeader hdr;
+            assert(proto::decode_data_header_fast(pkt.data(), pkt.size(), hdr));
+            if (r2.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                             hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle)) {
+                n2_ready_to_tx = true;
             }
+            (void)r3.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                               hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle);
         }
+        assert(n2_ready_to_tx && r2.digest(1, cycle) != 0ULL);
+        assert(r3.is_complete(1, cycle) && !r3.is_complete(2, cycle));
+
+        // Hop 2: Node 2 processes Node 1 and broadcasts to Node 3 and Node 1
+        bool n3_ready_to_tx = false;
+        for (const auto& pkt : f2) {
+            proto::PacketHeader hdr;
+            assert(proto::decode_data_header_fast(pkt.data(), pkt.size(), hdr));
+            if (r3.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                             hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle)) {
+                n3_ready_to_tx = r3.is_complete(1, cycle) && r3.is_complete(2, cycle);
+            }
+            (void)r1.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                               hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle);
+        }
+        assert(n3_ready_to_tx && r3.digest(2, cycle) != 0ULL);
+        assert(r1.is_complete(2, cycle) && !r1.is_complete(3, cycle));
+
+        // Hop 3: Node 3 processes Node 2 and broadcasts to Node 1 and Node 2
+        bool n1_cycle_done = false;
+        for (const auto& pkt : f3) {
+            proto::PacketHeader hdr;
+            assert(proto::decode_data_header_fast(pkt.data(), pkt.size(), hdr));
+            if (r1.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                             hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle)) {
+                n1_cycle_done = r1.is_complete(2, cycle) && r1.is_complete(3, cycle);
+            }
+            (void)r2.feed_fast(hdr.node_id, hdr.cycle_id, hdr.frag_index,
+                               hdr.payload_len, pkt.data() + proto::kHeaderSize, cycle);
+        }
+        assert(n1_cycle_done);
+        assert(r1.digest(2, cycle) == r3.digest(2, cycle));
+        assert(r1.digest(3, cycle) == r2.digest(3, cycle));
     }
 
-    // Case 2: Peer starts 40 us LATE (clamped by 3 us TX send_prepared time when very late)
-    // and has a -35 ppm slower crystal (-35 ns/ms).
-    {
-        ClockSyncServo servo;
-        servo.reset(kOneWayNs);
-        double true_peer_early_ns = -40000.0; // Peer wakes 40 us AFTER coordinator
-        (void)kPeriodNs;
-        for (int cycle = 0; cycle < 10000; ++cycle) {
-            const int64_t coord_lateness_ns = static_cast<int64_t>(rng() % 500);
-            const int64_t switch_queue_ns = (rng() % 10 < 7)
-                ? static_cast<int64_t>(rng() % 1000)
-                : static_cast<int64_t>(5000 + (rng() % 25000));
-            // If peer woke up so late that packet already arrived before send_prepared (3 us) finished,
-            // userspace polls RX at sched + 3000 ns.
-            const int64_t raw_arrival = static_cast<int64_t>(std::llround(true_peer_early_ns)) +
-                                        coord_lateness_ns + kOneWayNs + switch_queue_ns;
-            const int64_t rx_minus_sched = std::max<int64_t>(3000, raw_arrival);
-            const int64_t adj_ns = servo.observe_and_adjust(rx_minus_sched, coord_lateness_ns);
-            true_peer_early_ns += -35.0 - static_cast<double>(adj_ns);
-            if (cycle > 100) {
-                assert(std::fabs(true_peer_early_ns) < 2500.0);
-            }
-        }
-    }
-
-    std::cout << "[PASS] test_clock_sync_servo\n";
+    std::cout << "[PASS] test_sequential_relay_pipeline\n";
 }
 
+// Проверяет расчет перцентилей гистограммы и фоновую запись строк в CSV-файл.
 static void test_histogram_and_csv() {
     Histogram h(5);
     h.record(45, false);
@@ -296,6 +325,7 @@ static void test_histogram_and_csv() {
     std::cout << "[PASS] test_histogram_and_csv\n";
 }
 
+// Выполняет 5000 итераций случайного мутационного фаззинга INI-парсера конфигурации.
 static void test_fuzz_config() {
     const char* seeds[] = {
         "",
@@ -335,11 +365,12 @@ static void test_fuzz_config() {
     std::cout << "[PASS] test_fuzz_config\n";
 }
 
+// Запускает все модульные и фаззинг-тесты ядра программы.
 int main() {
     test_config();
     test_protocol_and_fragmentation();
     test_neighbor_discovery();
-    test_clock_sync_servo();
+    test_sequential_relay_pipeline();
     test_histogram_and_csv();
     test_fuzz_config();
     std::cout << "All core & fuzz tests passed!\n";

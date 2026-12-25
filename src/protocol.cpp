@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+// Разбивает исходный массив байт на фрагменты с 32-байтным заголовком MC v2.
 void fragment_payload(uint32_t node_id,
                       uint32_t cycle_id,
                       const uint8_t* data,
@@ -45,6 +46,7 @@ void fragment_payload(uint32_t node_id,
     }
 }
 
+// Проверяет размерности и инициализирует двухслотовый буфер сборки сообщений.
 ReassemblyBuffer::ReassemblyBuffer(uint32_t max_payload_size,
                                    uint16_t fragment_stride)
     : max_payload_size_(max_payload_size),
@@ -56,6 +58,7 @@ ReassemblyBuffer::ReassemblyBuffer(uint32_t max_payload_size,
     }
 }
 
+// Выделяет память под четный и нечетный слоты сборки для конкретного соседа.
 void ReassemblyBuffer::prepare_peer(uint32_t node_id) {
     if (node_id == 0 || node_id >= kNodeSlots) {
         throw std::invalid_argument("Peer node_id must be in [1, 255]");
@@ -71,6 +74,21 @@ void ReassemblyBuffer::prepare_peer(uint32_t node_id) {
     prepared_[node_id] = 1;
 }
 
+// Очищает метаданные всех выделенных слотов сборки перед новым прогоном.
+void ReassemblyBuffer::clear_all() noexcept {
+    for (uint32_t id = 1; id < kNodeSlots; ++id) {
+        if (!prepared_[id]) continue;
+        for (auto& slot : slots_[id]) {
+            slot.cycle_id = UINT32_MAX;
+            slot.received_count = 0;
+            slot.complete = false;
+            slot.seen_mask = 0;
+            slot.digest = 0;
+        }
+    }
+}
+
+// Проверяет заголовок фрагмента и добавляет его данные и свертку в слот цикла.
 bool ReassemblyBuffer::feed_fragment(const proto::PacketHeader& hdr,
                                      const uint8_t* payload,
                                      uint32_t current_cycle) {
@@ -110,6 +128,7 @@ bool ReassemblyBuffer::feed_fragment(const proto::PacketHeader& hdr,
         slot.received_count = 0;
         slot.complete = false;
         slot.seen_mask = 0;
+        slot.digest = 0;
         if (hdr.frag_count > 64) {
             std::fill(slot.received_mask.begin(),
                       slot.received_mask.begin() + hdr.frag_count, 0);
@@ -129,7 +148,9 @@ bool ReassemblyBuffer::feed_fragment(const proto::PacketHeader& hdr,
         slot.received_mask[hdr.frag_index] = 1;
     }
 
-    std::memcpy(slot.payload.data() + offset, payload, hdr.payload_len);
+    uint8_t* dst = slot.payload.data() + offset;
+    std::memcpy(dst, payload, hdr.payload_len);
+    slot.digest ^= process_fragment_chunk(hdr.node_id, hdr.cycle_id, hdr.frag_index, dst, hdr.payload_len);
     ++slot.received_count;
     if (slot.received_count == slot.fragment_count) {
         slot.complete = true;
@@ -138,16 +159,19 @@ bool ReassemblyBuffer::feed_fragment(const proto::PacketHeader& hdr,
     return false;
 }
 
+// Возвращает указатель на собранный буфер сообщения соседа за указанный цикл.
 const uint8_t* ReassemblyBuffer::data(uint32_t node_id, uint32_t cycle_id) const noexcept {
     if (!is_complete(node_id, cycle_id)) return nullptr;
     return slots_[node_id][cycle_id & 1U].payload.data();
 }
 
+// Возвращает длину собранного буфера сообщения соседа в байтах.
 uint32_t ReassemblyBuffer::size(uint32_t node_id, uint32_t cycle_id) const noexcept {
     if (!is_complete(node_id, cycle_id)) return 0;
     return slots_[node_id][cycle_id & 1U].total_size;
 }
 
+// Вычисляет 64-битную контрольную свертку по всему буферу принятых данных.
 uint64_t process_received_data_stub(uint32_t node_id,
                                     uint32_t cycle_id,
                                     const uint8_t* data,
@@ -171,6 +195,7 @@ uint64_t process_received_data_stub(uint32_t node_id,
     return acc;
 }
 
+// Инициализирует конечный автомат обнаружения соседей и параметров таймаута.
 NeighborDiscovery::NeighborDiscovery(uint32_t self_id,
                                      uint32_t expected_nodes,
                                      uint32_t timeout_ms,
@@ -180,6 +205,7 @@ NeighborDiscovery::NeighborDiscovery(uint32_t self_id,
       timeout_(std::chrono::milliseconds(timeout_ms)),
       on_event_(std::move(on_event)) {}
 
+// Регистрирует приход пакета от соседа и обновляет его статус в таблице.
 void NeighborDiscovery::on_packet(uint32_t node_id, proto::NodeState state, Clock::time_point now) {
     if (node_id == 0 || node_id >= neighbors_.size() || node_id == self_id_) {
         return;
@@ -197,9 +223,7 @@ void NeighborDiscovery::on_packet(uint32_t node_id, proto::NodeState state, Cloc
     }
 
     const bool was_alive = info.alive;
-    if (state == proto::NodeState::DONE ||
-        (info.state != proto::NodeState::SYNCED &&
-         info.state != proto::NodeState::DONE)) {
+    if (state == proto::NodeState::DONE || info.state != proto::NodeState::DONE) {
         info.state = state;
     }
     info.last_seen = now;
@@ -209,6 +233,7 @@ void NeighborDiscovery::on_packet(uint32_t node_id, proto::NodeState state, Cloc
     }
 }
 
+// Проверяет всех известных соседей на истечение времени ожидания маяков.
 size_t NeighborDiscovery::check_timeouts(Clock::time_point now) {
     size_t disconnected = 0;
     for (uint32_t id = 1; id < neighbors_.size(); ++id) {
@@ -222,6 +247,7 @@ size_t NeighborDiscovery::check_timeouts(Clock::time_point now) {
     return disconnected;
 }
 
+// Подсчитывает число активных соседних узлов на текущий момент.
 size_t NeighborDiscovery::active_count() const noexcept {
     size_t count = 0;
     for (uint32_t id = 1; id < neighbors_.size(); ++id) {
@@ -230,6 +256,7 @@ size_t NeighborDiscovery::active_count() const noexcept {
     return count;
 }
 
+// Подсчитывает число живых соседей в состояниях READY, RUNNING или DONE.
 size_t NeighborDiscovery::ready_or_running_count() const noexcept {
     size_t count = 0;
     for (uint32_t id = 1; id < neighbors_.size(); ++id) {
@@ -237,13 +264,14 @@ size_t NeighborDiscovery::ready_or_running_count() const noexcept {
         if (info.alive &&
             (info.state == proto::NodeState::READY ||
              info.state == proto::NodeState::RUNNING ||
-             info.state == proto::NodeState::SYNCED)) {
+             info.state == proto::NodeState::DONE)) {
             ++count;
         }
     }
     return count;
 }
 
+// Формирует список идентификаторов всех активных соседей по возрастанию ID.
 std::vector<uint32_t> NeighborDiscovery::active_node_ids() const {
     std::vector<uint32_t> ids;
     for (uint32_t id = 1; id < neighbors_.size(); ++id) {
@@ -252,34 +280,23 @@ std::vector<uint32_t> NeighborDiscovery::active_node_ids() const {
     return ids;
 }
 
+// Возвращает true, когда обнаружены все expected_nodes - 1 соседей.
 bool NeighborDiscovery::all_expected_discovered() const noexcept {
     return (active_count() + 1U) >= expected_nodes_;
 }
 
+// Возвращает true, когда все ожидаемые соседи перешли минимум в состояние READY.
 bool NeighborDiscovery::all_expected_ready() const noexcept {
     return (ready_or_running_count() + 1U) >= expected_nodes_;
 }
 
+// Возвращает true, когда все ожидаемые соседи достигли состояния RUNNING.
 bool NeighborDiscovery::all_expected_running() const noexcept {
     size_t count = 0;
     for (uint32_t id = 1; id < neighbors_.size(); ++id) {
         const auto& info = neighbors_[id];
         if (info.alive &&
             (info.state == proto::NodeState::RUNNING ||
-             info.state == proto::NodeState::SYNCED ||
-             info.state == proto::NodeState::DONE)) {
-            ++count;
-        }
-    }
-    return (count + 1U) >= expected_nodes_;
-}
-
-bool NeighborDiscovery::all_expected_synchronized() const noexcept {
-    size_t count = 0;
-    for (uint32_t id = 1; id < neighbors_.size(); ++id) {
-        const auto& info = neighbors_[id];
-        if (info.alive &&
-            (info.state == proto::NodeState::SYNCED ||
              info.state == proto::NodeState::DONE)) {
             ++count;
         }

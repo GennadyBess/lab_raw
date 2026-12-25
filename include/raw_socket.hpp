@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+// Выполняет процессорную паузу (PAUSE/YIELD) внутри циклов активного ожидания.
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
@@ -37,9 +38,12 @@ public:
         std::vector<mmsghdr> msgs;
         std::vector<iovec> iovs;
 
+        // Возвращает указатель на начало i-го предсобранного Ethernet-кадра в буфере.
         uint8_t* frame_ptr(size_t i) noexcept { return slab.data() + i * stride; }
+        // Возвращает константный указатель на начало i-го предсобранного Ethernet-кадра.
         const uint8_t* frame_ptr(size_t i) const noexcept { return slab.data() + i * stride; }
 
+        // Обновляет номер цикла и временную метку прямо в заголовках готовых кадров.
         inline void set_cycle_metadata(uint32_t cycle_id, uint64_t frag0_timestamp_ns) noexcept {
             const uint32_t be_cycle = proto::bswap32(cycle_id);
             for (size_t i = 0; i < count; ++i) {
@@ -53,25 +57,34 @@ public:
     };
 
     RawSocket() = default;
+    // Освобождает mmap-кольцо и закрывает файловые дескрипторы сокета и epoll.
     ~RawSocket();
 
     RawSocket(const RawSocket&) = delete;
     RawSocket& operator=(const RawSocket&) = delete;
 
+    // Открывает сокет AF_PACKET, настраивает интерфейс, опции ядра и кольцо TPACKET_V2.
     bool init(const AppConfig& cfg, std::string& error_msg);
+    // Снимает отображение mmap-кольца и закрывает открытые дескрипторы сокета.
     void close_socket() noexcept;
 
+    // Предварительно формирует в памяти все исходящие Ethernet-кадры сообщения узла.
     void prepare_tx_frames(uint32_t node_id,
                            const std::vector<uint8_t>& data,
                            uint16_t max_frag_payload,
                            PreparedTxFrames& out) const;
 
+    // Отправляет одиночный короткий служебный пакет (HEARTBEAT) в Ethernet-сеть.
     bool send_packet(const uint8_t* proto_data, size_t proto_len) noexcept;
+    // Ожидает появления входящих кадров на этапе барьера через кольцо или epoll_wait.
     bool wait_readable(int timeout_ms) noexcept;
 
+    // Возвращает системное имя привязанного сетевого интерфейса.
     const std::string& interface_name() const noexcept { return if_name_; }
+    // Возвращает true, если активно zero-syscall кольцо приема TPACKET_V2.
     bool rx_ring_enabled() const noexcept { return rx_ring_enabled_; }
 
+    // Отправляет пачку подготовленных Ethernet-кадров одним неблокирующим вызовом sendmmsg.
     inline bool send_prepared(PreparedTxFrames& prepared) noexcept {
         if (sock_fd_ < 0 || prepared.count == 0) return false;
 
@@ -119,8 +132,7 @@ public:
         return true;
     }
 
-    // Zero-syscall RX polling when PACKET_RX_RING (TPACKET_V2) is active;
-    // pre-initialized recvmmsg/recvfrom fallback otherwise.
+    // Читает принятые кадры из mmap-кольца TPACKET_V2 без системных вызовов (либо через fallback).
     template <typename Handler>
     inline size_t poll_rx(size_t max_frames, Handler&& handler) noexcept {
         if (sock_fd_ < 0 || max_frames == 0) return 0;
@@ -159,10 +171,14 @@ public:
     }
 
 private:
+    // Определяет индекс сетевого интерфейса и считывает его аппаратный MAC-адрес.
     bool resolve_interface(const AppConfig& cfg, std::string& error_msg);
+    // Выделяет и отображает в память процесса приемное кольцо PACKET_RX_RING (TPACKET_V2).
     void setup_rx_ring() noexcept;
+    // Выделяет буферы резервного пакетного приема через recvmmsg/recvfrom.
     void init_fallback_rx_buffers();
 
+    // Резервный метод чтения входящих кадров через recvmmsg при отключенном RX_RING.
     template <typename Handler>
     size_t poll_rx_fallback(size_t max_frames, Handler&& handler) noexcept {
         const unsigned int count = static_cast<unsigned int>(

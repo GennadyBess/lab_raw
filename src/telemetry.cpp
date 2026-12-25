@@ -14,15 +14,18 @@
 #include <unistd.h>
 #endif
 
+// Предварительно резервирует вектор под заданное число измерений циклов.
 Histogram::Histogram(size_t reserve_count) {
     durations_us_.reserve(reserve_count);
 }
 
+// Сохраняет время выполнения очередного цикла и учитывает факт таймаута.
 void Histogram::record(double duration_us, bool timed_out) {
     durations_us_.push_back(duration_us);
     if (timed_out) ++timeout_count_;
 }
 
+// Сортирует замеры, рассчитывает статистику (Min/Avg/P50/P95/P99/Max) и печатает гистограмму.
 void Histogram::print_report(uint32_t target_us) const {
     if (durations_us_.empty()) {
         std::cout << "No cycles recorded.\n";
@@ -122,6 +125,7 @@ void Histogram::print_report(uint32_t target_us) const {
     std::cout << "====================================================\n";
 }
 
+// Создает CSV-файл, записывает заголовок столбцов и запускает рабочий поток логгера.
 AsyncCsvWriter::AsyncCsvWriter(const std::string& path, int excluded_rt_cpu)
     : file_(path, std::ios::out | std::ios::trunc),
       filename_(path),
@@ -133,10 +137,12 @@ AsyncCsvWriter::AsyncCsvWriter(const std::string& path, int excluded_rt_cpu)
     worker_ = std::thread([this] { run(); });
 }
 
+// Завершает работу фонового потока записи при разрушении объекта.
 AsyncCsvWriter::~AsyncCsvWriter() {
     finish();
 }
 
+// Сигнализирует потоку о завершении и ждет полного сброса очереди в файл.
 void AsyncCsvWriter::finish() {
     if (worker_.joinable()) {
         stopping_.store(true, std::memory_order_release);
@@ -149,6 +155,7 @@ void AsyncCsvWriter::finish() {
     }
 }
 
+// Снимает RT-приоритет и привязывает поток записи ко всем ядрам, кроме боевого RT-ядра.
 void AsyncCsvWriter::isolate_worker_from_rt_cpu() noexcept {
 #ifdef __linux__
     sched_param param{};
@@ -176,6 +183,7 @@ void AsyncCsvWriter::isolate_worker_from_rt_cpu() noexcept {
 #endif
 }
 
+// Вычитывает записи из SPSC-очереди и блоками по 32 КБ записывает их на диск.
 void AsyncCsvWriter::run() {
     isolate_worker_from_rt_cpu();
     std::string batch;

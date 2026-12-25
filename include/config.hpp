@@ -22,7 +22,7 @@ struct AppConfig {
     // [exchange]
     uint32_t num_cycles = 10000;
     uint32_t payload_size = 2048;
-    uint16_t max_fragment_payload = 1400;
+    uint16_t max_fragment_payload = 512;
     uint32_t cycle_timeout_us = 200;
     uint32_t cycle_period_us = 1000;
     int busy_poll_us = 50;
@@ -48,13 +48,20 @@ struct AppConfig {
     bool crash_test = false;
 };
 
+// Парсит текстовый MAC-адрес формата xx:xx:xx:xx:xx:xx в массив из 6 байт.
 bool parse_mac_bytes(const std::string& mac, std::array<uint8_t, 6>& out);
+// Проверяет строку IPv4-адреса и переводит ее в 32-битное число Big-Endian.
 bool parse_ipv4_be(const std::string& ip, uint32_t& out_be);
+// Загружает параметры конфигурации из INI-файла на диске.
 bool load_config_from_ini(const std::string& path, AppConfig& cfg, std::string& error_msg);
+// Загружает параметры конфигурации из буфера в памяти (для тестов и фаззинга).
 bool load_config_from_buffer(const uint8_t* data, size_t size, AppConfig& cfg, std::string& error_msg);
+// Разбирает флаги командной строки, читает INI-файл и проверяет конфигурацию.
 bool parse_cli_and_load_config(int argc, char* argv[], AppConfig& cfg, std::string& error_msg, bool& help_requested);
+// Проверяет допустимость диапазонов всех параметров конфигурации.
 bool validate_config(const AppConfig& cfg, std::string& error_msg);
+// Выводит текущую конфигурацию узла в стандартный поток вывода.
 void print_config(const AppConfig& cfg);
 
-// Deliberately triggers SIGSEGV for Lab 3 coredump & gdb backtrace analysis (--crash-test).
+// Намеренно вызывает SIGSEGV для проверки генерации core-дампа и анализа в gdb (--crash-test).
 [[noreturn]] void trigger_test_crash(const char* context);

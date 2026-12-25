@@ -24,8 +24,7 @@ enum class NodeState : uint8_t {
     DISCOVERING = 0,
     READY = 1,
     RUNNING = 2,
-    DONE = 3,
-    SYNCED = 4
+    DONE = 3
 };
 
 // Precomputed big-endian 32-bit prefix: magic (0x4D43) | version (0x02) | DATA_FRAG (0x02).
@@ -44,8 +43,8 @@ struct PacketHeader {
     uint16_t frag_count = 0;
     uint32_t total_size = 0;
     uint16_t payload_len = 0;
-    uint16_t flags = 0;        // HEARTBEAT: low byte = NodeState, high byte = SyncOp
-    uint64_t timestamp_ns = 0; // SYNCED / DATA_FRAG[0]: timing metadata in ns
+    uint16_t flags = 0;        // HEARTBEAT: low byte = NodeState; DATA_FRAG: fragment stride
+    uint64_t timestamp_ns = 0; // Optional timing metadata in ns
 };
 
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -53,6 +52,7 @@ inline uint16_t bswap16(uint16_t v) noexcept { return v; }
 inline uint32_t bswap32(uint32_t v) noexcept { return v; }
 inline uint64_t bswap64(uint64_t v) noexcept { return v; }
 #elif defined(__GNUC__) || defined(__clang__)
+// Меняет порядок байт в 16/32/64-битных целых числах (инструкции BSWAP).
 inline uint16_t bswap16(uint16_t v) noexcept { return __builtin_bswap16(v); }
 inline uint32_t bswap32(uint32_t v) noexcept { return __builtin_bswap32(v); }
 inline uint64_t bswap64(uint64_t v) noexcept { return __builtin_bswap64(v); }
@@ -68,39 +68,46 @@ inline uint64_t bswap64(uint64_t v) noexcept {
 }
 #endif
 
+// Записывает 16-битное число в буфер в сетевом порядке байт (Big-Endian).
 inline void write_u16_be(uint8_t* dst, uint16_t v) noexcept {
     const uint16_t be = bswap16(v);
     std::memcpy(dst, &be, sizeof(be));
 }
 
+// Записывает 32-битное число в буфер в сетевом порядке байт (Big-Endian).
 inline void write_u32_be(uint8_t* dst, uint32_t v) noexcept {
     const uint32_t be = bswap32(v);
     std::memcpy(dst, &be, sizeof(be));
 }
 
+// Записывает 64-битное число в буфер в сетевом порядке байт (Big-Endian).
 inline void write_u64_be(uint8_t* dst, uint64_t v) noexcept {
     const uint64_t be = bswap64(v);
     std::memcpy(dst, &be, sizeof(be));
 }
 
+// Считывает 16-битное число Big-Endian из буфера в порядок байт хоста.
 inline uint16_t read_u16_be(const uint8_t* src) noexcept {
     uint16_t be = 0;
     std::memcpy(&be, src, sizeof(be));
     return bswap16(be);
 }
 
+// Считывает 32-битное число Big-Endian из буфера в порядок байт хоста.
 inline uint32_t read_u32_be(const uint8_t* src) noexcept {
     uint32_t be = 0;
     std::memcpy(&be, src, sizeof(be));
     return bswap32(be);
 }
 
+// Считывает 64-битное число Big-Endian из буфера в порядок байт хоста.
 inline uint64_t read_u64_be(const uint8_t* src) noexcept {
     uint64_t be = 0;
     std::memcpy(&be, src, sizeof(be));
     return bswap64(be);
 }
 
+// Сериализует структуру заголовка PacketHeader в 32-байтный буфер кадра.
 inline void encode_header(const PacketHeader& hdr, uint8_t* out_buf) noexcept {
     write_u16_be(out_buf + 0, hdr.magic);
     out_buf[2] = hdr.version;
@@ -115,6 +122,7 @@ inline void encode_header(const PacketHeader& hdr, uint8_t* out_buf) noexcept {
     write_u64_be(out_buf + 24, hdr.timestamp_ns);
 }
 
+// Декодирует и проверяет полный 32-байтный заголовок пакета MC v2.
 inline bool decode_header(const uint8_t* buf, size_t len, PacketHeader& hdr) noexcept {
     if (len < kHeaderSize) return false;
     hdr.magic = read_u16_be(buf + 0);
@@ -133,7 +141,7 @@ inline bool decode_header(const uint8_t* buf, size_t len, PacketHeader& hdr) noe
     return len >= kHeaderSize + hdr.payload_len;
 }
 
-// Fast-path decoder for hot DATA_FRAG loop: validates magic+version+DATA_FRAG in one u32 load.
+// Быстро декодирует заголовок DATA_FRAG с проверкой префикса за одно 32-битное чтение.
 inline bool decode_data_header_fast(const uint8_t* buf, size_t len, PacketHeader& hdr) noexcept {
     if (len < kHeaderSize || read_u32_be(buf) != kDataFragPrefix) return false;
     hdr.magic = kMagic;
@@ -146,16 +154,50 @@ inline bool decode_data_header_fast(const uint8_t* buf, size_t len, PacketHeader
     hdr.total_size = read_u32_be(buf + 16);
     hdr.payload_len = read_u16_be(buf + 20);
     hdr.flags = read_u16_be(buf + 22);
-    hdr.timestamp_ns = (hdr.frag_index == 0) ? read_u64_be(buf + 24) : 0ULL;
+    hdr.timestamp_ns = 0ULL;
     return len >= kHeaderSize + hdr.payload_len;
 }
 
 } // namespace proto
 
 // ============================================================================
-// Fragmentation, 2-Slot Reassembly & Payload Processing
+// Fragmentation, 2-Slot Reassembly & On-the-Fly Payload Processing
 // ============================================================================
 
+// Вычисляет 64-битную перемешивающую свертку одного принятого фрагмента «на лету».
+inline uint64_t process_fragment_chunk(uint32_t node_id,
+                                       uint32_t cycle_id,
+                                       uint16_t frag_index,
+                                       const uint8_t* data,
+                                       uint16_t size) noexcept {
+    if (data == nullptr || size == 0) {
+        return 0ULL;
+    }
+
+    uint64_t acc = (static_cast<uint64_t>(node_id) << 32) ^
+                   (static_cast<uint64_t>(cycle_id) << 16) ^
+                   static_cast<uint64_t>(frag_index);
+    uint16_t offset = 0;
+    while (offset + sizeof(uint64_t) <= size) {
+        uint64_t word = 0;
+        std::memcpy(&word, data + offset, sizeof(word));
+        acc ^= word + 0x9E3779B97F4A7C15ULL + (acc << 6) + (acc >> 2);
+        offset = static_cast<uint16_t>(offset + sizeof(uint64_t));
+    }
+    while (offset < size) {
+        acc ^= static_cast<uint64_t>(data[offset]) + 0x9E3779B97F4A7C15ULL + (acc << 6) + (acc >> 2);
+        ++offset;
+    }
+    return acc;
+}
+
+// Вычисляет контрольную 64-битную свертку по целому собранному буферу сообщения.
+uint64_t process_received_data_stub(uint32_t node_id,
+                                    uint32_t cycle_id,
+                                    const uint8_t* data,
+                                    uint32_t size) noexcept;
+
+// Разбивает блок данных на массив пакетов MC v2 заданного максимального размера.
 void fragment_payload(uint32_t node_id,
                       uint32_t cycle_id,
                       const uint8_t* data,
@@ -165,15 +207,21 @@ void fragment_payload(uint32_t node_id,
 
 class ReassemblyBuffer {
 public:
+    // Инициализирует параметры двухслотового буфера сборки под размер сообщения и фрагмента.
     explicit ReassemblyBuffer(uint32_t max_payload_size,
                               uint16_t fragment_stride);
 
+    // Предварительно выделяет два слота памяти сборки для указанного соседнего узла.
     void prepare_peer(uint32_t node_id);
+    // Сбрасывает состояние всех подготовленных слотов сборки.
+    void clear_all() noexcept;
 
+    // Универсальный метод добавления фрагмента с полной проверкой полей заголовка.
     bool feed_fragment(const proto::PacketHeader& hdr,
                        const uint8_t* payload,
                        uint32_t current_cycle);
 
+    // Быстро укладывает фрагмент в слот цикла, считает его свертку и сообщает о полной сборке.
     inline bool feed_fast(uint32_t node_id,
                           uint32_t cycle_id,
                           uint16_t frag_index,
@@ -197,6 +245,7 @@ public:
             slot.received_count = 0;
             slot.complete = false;
             slot.seen_mask = 0;
+            slot.digest = 0;
             if (max_fragment_count_ > 64) {
                 std::fill(slot.received_mask.begin(),
                           slot.received_mask.begin() + max_fragment_count_, 0);
@@ -214,7 +263,9 @@ public:
             slot.received_mask[frag_index] = 1;
         }
 
-        std::memcpy(slot.payload.data() + offset, payload, payload_len);
+        uint8_t* dst = slot.payload.data() + offset;
+        std::memcpy(dst, payload, payload_len);
+        slot.digest ^= process_fragment_chunk(node_id, cycle_id, frag_index, dst, payload_len);
         ++slot.received_count;
         if (slot.received_count == max_fragment_count_) {
             slot.complete = true;
@@ -223,14 +274,31 @@ public:
         return false;
     }
 
+    // Проверяет, собраны ли все фрагменты от узла node_id за цикл cycle_id.
     inline bool is_complete(uint32_t node_id, uint32_t cycle_id) const noexcept {
         if (node_id == 0 || node_id >= kNodeSlots || !prepared_[node_id]) return false;
         const Slot& slot = slots_[node_id][cycle_id & 1U];
         return slot.cycle_id == cycle_id && slot.complete;
     }
 
+    // Проверяет, поступил ли хотя бы один фрагмент от узла node_id за цикл cycle_id.
+    inline bool has_any_fragment(uint32_t node_id, uint32_t cycle_id) const noexcept {
+        if (node_id == 0 || node_id >= kNodeSlots || !prepared_[node_id]) return false;
+        const Slot& slot = slots_[node_id][cycle_id & 1U];
+        return slot.cycle_id == cycle_id && slot.received_count > 0;
+    }
+
+    // Возвращает готовую 64-битную свертку собранного сообщения узла за цикл cycle_id.
+    inline uint64_t digest(uint32_t node_id, uint32_t cycle_id) const noexcept {
+        if (!is_complete(node_id, cycle_id)) return 0ULL;
+        return slots_[node_id][cycle_id & 1U].digest;
+    }
+
+    // Возвращает указатель на собранный массив данных соседа (или nullptr, если сборка не завершена).
     const uint8_t* data(uint32_t node_id, uint32_t cycle_id) const noexcept;
+    // Возвращает размер собранного сообщения соседа в байтах.
     uint32_t size(uint32_t node_id, uint32_t cycle_id) const noexcept;
+    // Возвращает расчетное число фрагментов на одно полное сообщение.
     uint16_t max_fragment_count() const noexcept { return max_fragment_count_; }
 
 private:
@@ -238,6 +306,7 @@ private:
         uint32_t cycle_id = UINT32_MAX;
         uint32_t total_size = 0;
         uint64_t seen_mask = 0;
+        uint64_t digest = 0;
         uint16_t fragment_count = 0;
         uint16_t received_count = 0;
         bool complete = false;
@@ -253,13 +322,8 @@ private:
     std::array<uint8_t, kNodeSlots> prepared_{};
 };
 
-uint64_t process_received_data_stub(uint32_t node_id,
-                                    uint32_t cycle_id,
-                                    const uint8_t* data,
-                                    uint32_t size) noexcept;
-
 // ============================================================================
-// Neighbor Discovery & Clock Phase Alignment
+// Neighbor Discovery
 // ============================================================================
 
 struct NeighborInfo {
@@ -275,22 +339,30 @@ public:
     using Clock = std::chrono::steady_clock;
     using EventCallback = std::function<void(uint32_t node_id, bool connected)>;
 
+    // Создает таблицу отслеживания соседей с заданным числом узлов и таймаутом.
     NeighborDiscovery(uint32_t self_id,
                       uint32_t expected_nodes,
                       uint32_t timeout_ms,
                       EventCallback on_event = nullptr);
 
+    // Обновляет состояние и время последней активности соседа при приеме пакета.
     void on_packet(uint32_t node_id, proto::NodeState state, Clock::time_point now);
+    // Помечает соседей отключенными при превышении таймаута молчания.
     size_t check_timeouts(Clock::time_point now);
 
+    // Возвращает количество активных обнаруженных соседних узлов.
     size_t active_count() const noexcept;
+    // Возвращает количество соседей, достигших состояния READY или выше.
     size_t ready_or_running_count() const noexcept;
+    // Возвращает отсортированный список идентификаторов всех живых соседей.
     std::vector<uint32_t> active_node_ids() const;
 
+    // Проверяет, обнаружены ли все ожидаемые участники кластера.
     bool all_expected_discovered() const noexcept;
+    // Проверяет, подтвердили ли все участники готовность буферов (READY).
     bool all_expected_ready() const noexcept;
+    // Проверяет, перешли ли все участники к запуску рабочего обмена (RUNNING).
     bool all_expected_running() const noexcept;
-    bool all_expected_synchronized() const noexcept;
 
 private:
     uint32_t self_id_;
@@ -298,58 +370,4 @@ private:
     std::chrono::milliseconds timeout_;
     EventCallback on_event_;
     std::array<NeighborInfo, 256> neighbors_{};
-};
-
-class ClockSyncServo {
-public:
-    static constexpr size_t kWindowSize = 16;
-    static constexpr int64_t kMaxStepNs = 3000;
-    static constexpr int64_t kDeadbandNs = 300;
-    static constexpr int64_t kOutlierRejectNs = 500000;
-
-    void reset(int64_t one_way_delay_ns) noexcept {
-        one_way_delay_ns_ = std::max<int64_t>(0, one_way_delay_ns);
-        count_ = 0;
-        pos_ = 0;
-        samples_.fill(0);
-    }
-
-    int64_t observe_and_adjust(int64_t rx_minus_scheduled_ns,
-                               int64_t coord_tx_lateness_ns) noexcept {
-        const int64_t err_ns = rx_minus_scheduled_ns - coord_tx_lateness_ns - one_way_delay_ns_;
-        if (err_ns > kOutlierRejectNs || err_ns < -kOutlierRejectNs) {
-            return 0;
-        }
-
-        samples_[pos_] = err_ns;
-        pos_ = (pos_ + 1) % kWindowSize;
-        if (count_ < kWindowSize) ++count_;
-
-        int64_t min_err = samples_[0];
-        for (size_t i = 1; i < count_; ++i) {
-            if (samples_[i] < min_err) min_err = samples_[i];
-        }
-
-        if (min_err >= -kDeadbandNs && min_err <= kDeadbandNs) {
-            return 0;
-        }
-
-        const int64_t raw_step = min_err / 3;
-        const int64_t adj = std::clamp<int64_t>(
-            raw_step != 0 ? raw_step : (min_err > 0 ? 1 : -1),
-            -kMaxStepNs, kMaxStepNs);
-
-        for (size_t i = 0; i < count_; ++i) {
-            samples_[i] -= adj;
-        }
-        return adj;
-    }
-
-    int64_t one_way_delay_ns() const noexcept { return one_way_delay_ns_; }
-
-private:
-    int64_t one_way_delay_ns_ = 0;
-    size_t count_ = 0;
-    size_t pos_ = 0;
-    std::array<int64_t, kWindowSize> samples_{};
 };

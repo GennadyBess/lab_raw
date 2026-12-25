@@ -11,6 +11,7 @@
 
 namespace {
 
+// Преобразует 32-битное число из порядка байт хоста в сетевой (Big-Endian).
 uint32_t host_to_be32(uint32_t v) noexcept {
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     return v;
@@ -22,6 +23,7 @@ uint32_t host_to_be32(uint32_t v) noexcept {
 #endif
 }
 
+// Обрезает пробельные символы по краям строки.
 std::string trim(const std::string& s) {
     size_t start = 0;
     while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
@@ -34,6 +36,7 @@ std::string trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+// Переводит все ASCII-символы строки в нижний регистр.
 std::string to_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
@@ -41,6 +44,7 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+// Распознает булево значение (true/false, 1/0, yes/no, on/off).
 bool parse_bool(const std::string& val, bool& out) {
     const std::string l = to_lower(trim(val));
     if (l == "true" || l == "1" || l == "yes" || l == "on") {
@@ -54,6 +58,7 @@ bool parse_bool(const std::string& val, bool& out) {
     return false;
 }
 
+// Безопасно парсит беззнаковое 32-битное число (включая hex с префиксом 0x).
 bool parse_u32(const std::string& val, uint32_t& out) {
     try {
         size_t idx = 0;
@@ -68,6 +73,7 @@ bool parse_u32(const std::string& val, uint32_t& out) {
     }
 }
 
+// Безопасно парсит знаковое 32-битное десятичное число.
 bool parse_i32(const std::string& val, int& out) {
     try {
         size_t idx = 0;
@@ -81,6 +87,7 @@ bool parse_i32(const std::string& val, int& out) {
     }
 }
 
+// Построчно разбирает INI-конфигурацию из входного потока в структуру AppConfig.
 bool load_config_from_stream(std::istream& stream, AppConfig& cfg, std::string& error_msg) {
     std::string line;
     std::string current_section;
@@ -213,6 +220,7 @@ bool load_config_from_stream(std::istream& stream, AppConfig& cfg, std::string& 
     return true;
 }
 
+// Считывает и разбивает на токены аргументы CLI из файла или потока (--args-file).
 bool load_args_from_stream(std::istream& in, std::vector<std::string>& out_tokens, std::string& error_msg) {
     constexpr size_t kMaxArgBytes = 65536;
     constexpr size_t kMaxTokens = 256;
@@ -275,6 +283,7 @@ bool load_args_from_stream(std::istream& in, std::vector<std::string>& out_token
     return true;
 }
 
+// Собирает единый список аргументов CLI с учетом подстановки из --args-file.
 bool expand_cli_tokens(int argc, char* argv[], std::vector<std::string>& tokens, std::string& error_msg) {
     tokens.clear();
     for (int i = 1; i < argc; ++i) {
@@ -303,6 +312,7 @@ bool expand_cli_tokens(int argc, char* argv[], std::vector<std::string>& tokens,
     return true;
 }
 
+// Возвращает true, если указанный флаг командной строки требует следующего значения.
 bool flag_takes_value(const std::string& arg) {
     return arg == "-c" || arg == "--config" || arg == "--node-id" ||
            arg == "--expected-nodes" || arg == "--cycles" ||
@@ -311,6 +321,7 @@ bool flag_takes_value(const std::string& arg) {
 
 } // namespace
 
+// Парсит текстовый MAC-адрес формата xx:xx:xx:xx:xx:xx в массив из 6 байт.
 bool parse_mac_bytes(const std::string& mac, std::array<uint8_t, 6>& out) {
     if (mac.size() != 17) return false;
     unsigned int b[6]{};
@@ -329,6 +340,7 @@ bool parse_mac_bytes(const std::string& mac, std::array<uint8_t, 6>& out) {
     return true;
 }
 
+// Проверяет строку IPv4-адреса и переводит ее в 32-битное число Big-Endian.
 bool parse_ipv4_be(const std::string& ip, uint32_t& out_be) {
     if (ip.empty() || ip.size() > 15) return false;
     uint32_t acc = 0;
@@ -358,6 +370,7 @@ bool parse_ipv4_be(const std::string& ip, uint32_t& out_be) {
     return true;
 }
 
+// Открывает INI-файл и загружает из него параметры в AppConfig.
 bool load_config_from_ini(const std::string& path, AppConfig& cfg, std::string& error_msg) {
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -367,6 +380,7 @@ bool load_config_from_ini(const std::string& path, AppConfig& cfg, std::string& 
     return load_config_from_stream(file, cfg, error_msg);
 }
 
+// Загружает параметры INI из произвольного байтового буфера в памяти.
 bool load_config_from_buffer(const uint8_t* data, size_t size, AppConfig& cfg, std::string& error_msg) {
     if (!data && size > 0) {
         error_msg = "Null buffer";
@@ -377,6 +391,7 @@ bool load_config_from_buffer(const uint8_t* data, size_t size, AppConfig& cfg, s
     return load_config_from_stream(iss, cfg, error_msg);
 }
 
+// Проверяет корректность и совместимость всех полей конфигурации перед запуском.
 bool validate_config(const AppConfig& cfg, std::string& error_msg) {
     if (cfg.node_id == 0 || cfg.node_id > 255) {
         error_msg = "node_id must be in [1, 255]";
@@ -455,6 +470,7 @@ bool validate_config(const AppConfig& cfg, std::string& error_msg) {
     return true;
 }
 
+// Выполняет двухпроходный разбор CLI, чтение INI-файла и финальную валидацию.
 bool parse_cli_and_load_config(int argc, char* argv[], AppConfig& cfg, std::string& error_msg, bool& help_requested) {
     help_requested = false;
     std::vector<std::string> tokens;
@@ -533,6 +549,7 @@ bool parse_cli_and_load_config(int argc, char* argv[], AppConfig& cfg, std::stri
     return validate_config(cfg, error_msg);
 }
 
+// Печатает сводку активных параметров конфигурации узла в консоль.
 void print_config(const AppConfig& cfg) {
     std::cout << "=== Configuration (RAW L2) ===\n"
               << "  node_id              : " << cfg.node_id << "\n"
@@ -565,6 +582,7 @@ void print_config(const AppConfig& cfg) {
 #endif
 
 namespace {
+// Имитирует запись по нулевому указателю для сохранения кадра стека в core-дампе.
 [[noreturn]] LAB3_NOOPT void simulate_null_packet_deref(volatile uint32_t* faulty_packet_ptr,
                                                         uint32_t cycle_marker) {
     *faulty_packet_ptr = cycle_marker;
@@ -572,6 +590,7 @@ namespace {
 }
 } // namespace
 
+// Запускает тестовое аварийное падение SIGSEGV по ключу --crash-test.
 [[noreturn]] LAB3_NOOPT void trigger_test_crash(const char* context) {
     std::cerr << "[CrashTest] Triggering intentional SIGSEGV ("
               << (context != nullptr ? context : "test") << ")...\n";
