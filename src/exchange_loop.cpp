@@ -397,9 +397,7 @@ bool ExchangeLoop::run_cycles(std::atomic<bool>& running) {
         ? std::min<int64_t>(static_cast<int64_t>(cfg_.spin_window_us) * 1000LL, period_ns)
         : 0LL;
     const int64_t budget_ns = static_cast<int64_t>(cfg_.cycle_timeout_us) * 1000LL;
-    // cycle_timeout_us — жесткая граница активного замера и ожидания ответа.
-    // Раньше использовалось почти полное окно периода (например, 950 мкс при бюджете 200 мкс),
-    // из-за чего цикл продолжал ждать пакеты значительно дольше заданного лимита.
+
     const int64_t wait_window_ns = budget_ns;
 
     if (my_ring_idx_ == 0) {
