@@ -17,7 +17,8 @@ constexpr size_t kHeaderSize = 32;
 
 enum class PacketType : uint8_t {
     HEARTBEAT = 1,
-    DATA_FRAG = 2
+    DATA_FRAG = 2,
+    CYCLE_ACK = 3
 };
 
 enum class NodeState : uint8_t {
@@ -228,11 +229,20 @@ public:
                           uint16_t payload_len,
                           const uint8_t* payload,
                           uint32_t current_cycle) noexcept {
-        if (cycle_id < current_cycle || cycle_id > current_cycle + 1U) {
+        if (node_id == 0 || node_id >= kNodeSlots || !prepared_[node_id] ||
+            payload == nullptr || fragment_stride_ == 0 ||
+            cycle_id < current_cycle || cycle_id > current_cycle + 1U ||
+            frag_index >= max_fragment_count_) {
             return false;
         }
-        const uint32_t offset = static_cast<uint32_t>(frag_index) * fragment_stride_;
-        const uint32_t expected_len = std::min<uint32_t>(fragment_stride_, max_payload_size_ - offset);
+
+        const uint64_t offset64 = static_cast<uint64_t>(frag_index) * fragment_stride_;
+        if (offset64 >= max_payload_size_) {
+            return false;
+        }
+        const uint32_t offset = static_cast<uint32_t>(offset64);
+        const uint32_t expected_len = std::min<uint32_t>(
+            fragment_stride_, max_payload_size_ - offset);
         if (payload_len != expected_len) {
             return false;
         }

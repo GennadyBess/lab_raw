@@ -17,7 +17,7 @@ static void test_config() {
     assert(load_config_from_ini("config.ini", cfg, err));
     assert(validate_config(cfg, err));
     assert(cfg.node_id == 2);
-    assert(cfg.expected_nodes == 2);
+    assert(cfg.expected_nodes == 3);
     assert(cfg.ethertype == 0x88B5);
     assert(cfg.dst_mac == "ff:ff:ff:ff:ff:ff");
     assert(cfg.use_rx_ring == true);
@@ -94,6 +94,37 @@ static void test_protocol_and_fragmentation() {
 
     proto::PacketHeader h3;
     assert(proto::decode_data_header_fast(packets[3].data(), packets[3].size(), h3));
+
+    proto::PacketHeader ack{};
+    ack.type = static_cast<uint8_t>(proto::PacketType::CYCLE_ACK);
+    ack.node_id = 1;
+    ack.cycle_id = 42;
+    uint8_t ack_buf[proto::kHeaderSize]{};
+    proto::encode_header(ack, ack_buf);
+    proto::PacketHeader decoded_ack{};
+    assert(proto::decode_header(ack_buf, sizeof(ack_buf), decoded_ack));
+    assert(decoded_ack.type == static_cast<uint8_t>(proto::PacketType::CYCLE_ACK));
+    assert(decoded_ack.node_id == 1 && decoded_ack.cycle_id == 42);
+
+    ReassemblyBuffer retry_reasm(2048, 512);
+    retry_reasm.prepare_peer(2);
+    for (size_t idx = 0; idx < 4; ++idx) {
+        if (idx == 2) continue; // Simulate one dropped Ethernet fragment.
+        proto::PacketHeader rh{};
+        assert(proto::decode_data_header_fast(packets[idx].data(), packets[idx].size(), rh));
+        (void)retry_reasm.feed_fast(2, 50, rh.frag_index, rh.payload_len,
+                                    packets[idx].data() + proto::kHeaderSize, 50);
+    }
+    assert(!retry_reasm.is_complete(2, 50));
+    bool retry_completed = false;
+    for (size_t idx = 0; idx < 4; ++idx) {
+        proto::PacketHeader rh{};
+        assert(proto::decode_data_header_fast(packets[idx].data(), packets[idx].size(), rh));
+        retry_completed = retry_reasm.feed_fast(
+            2, 50, rh.frag_index, rh.payload_len,
+            packets[idx].data() + proto::kHeaderSize, 50) || retry_completed;
+    }
+    assert(retry_completed && retry_reasm.is_complete(2, 50));
     assert(h3.node_id == 2 && h3.cycle_id == 42 && h3.frag_index == 3 && h3.frag_count == 4);
 
     proto::PacketHeader hb_header{};
@@ -136,6 +167,9 @@ static void test_protocol_and_fragmentation() {
     assert(reasm.feed_fragment(h0, packets[0].data() + proto::kHeaderSize, 42));
     assert(reasm.is_complete(2, 42));
     assert(reasm.is_complete(2, 43));
+    // Invalid fragment indices and unprepared peers are rejected before buffer arithmetic.
+    assert(!reasm.feed_fast(2, 44, 4, 512, payload.data(), 44));
+    assert(!reasm.feed_fast(255, 44, 0, 512, payload.data(), 44));
     assert(std::vector<uint8_t>(reasm.data(2, 42), reasm.data(2, 42) + reasm.size(2, 42)) == payload);
     assert(std::vector<uint8_t>(reasm.data(2, 43), reasm.data(2, 43) + reasm.size(2, 43)) == payload);
 

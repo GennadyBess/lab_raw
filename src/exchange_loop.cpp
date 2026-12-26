@@ -38,6 +38,17 @@ inline bool is_done_heartbeat_from(const uint8_t* pkt,
     return hdr.node_id == expected_sender && state == proto::NodeState::DONE;
 }
 
+// Проверяет короткое подтверждение завершенного цикла от инициатора кольца.
+inline bool is_cycle_ack_from(const uint8_t* pkt,
+                              size_t pkt_len,
+                              uint32_t expected_sender,
+                              uint32_t expected_cycle) noexcept {
+    proto::PacketHeader hdr{};
+    return proto::decode_header(pkt, pkt_len, hdr) &&
+           hdr.type == static_cast<uint8_t>(proto::PacketType::CYCLE_ACK) &&
+           hdr.node_id == expected_sender && hdr.cycle_id == expected_cycle;
+}
+
 } // namespace
 
 // Инициализирует подсистемы обмена и заполняет передаваемый блок детерминированными данными.
@@ -108,7 +119,26 @@ bool ExchangeLoop::run(std::atomic<bool>& running) {
         send_heartbeat(proto::NodeState::DONE, cfg_.num_cycles);
     }
     if (csv_writer_) csv_writer_->finish();
-    histogram_.print_report(cfg_.cycle_timeout_us);
+    if (my_ring_idx_ == 0) {
+        histogram_.print_report(cfg_.cycle_timeout_us);
+    } else {
+        std::cout << "\n[Timing] Full end-to-end cycle time is measured only by initiator node "
+                  << initiator_id_ << ". This node records relay/recovery state, not a second global timer.\n";
+    }
+
+    const uint32_t rx_drops = socket_.read_rx_drop_count();
+    std::cout << "\n---------------- Link I/O Diagnostics ----------------\n"
+              << "  AF_PACKET RX drops : " << rx_drops << "\n"
+              << "  TX transient retries : " << socket_.tx_retry_count() << "\n"
+              << "  TX send errors : " << socket_.tx_error_count() << "\n"
+              << "-------------------------------------------------------\n";
+    if (rx_drops > 0) {
+        std::cerr << "[WARN] The kernel dropped " << rx_drops
+                  << " packets on this AF_PACKET socket; increase receive capacity or inspect NIC load.\n";
+    }
+    if (socket_.tx_error_count() > 0) {
+        std::cerr << "[WARN] Some Ethernet frame batches could not be fully queued for transmission.\n";
+    }
     return ok;
 }
 
@@ -123,6 +153,22 @@ void ExchangeLoop::send_heartbeat(proto::NodeState state, uint32_t cycle_id) noe
     header.flags = static_cast<uint16_t>(state);
     proto::encode_header(header, buffer);
     (void)socket_.send_packet(buffer, sizeof(buffer));
+}
+
+// Подтверждает последнему узлу, что инициатор получил все сообщения текущего круга.
+void ExchangeLoop::send_cycle_ack(uint32_t cycle_id) noexcept {
+    uint8_t buffer[proto::kHeaderSize];
+    proto::PacketHeader header{};
+    header.type = static_cast<uint8_t>(proto::PacketType::CYCLE_ACK);
+    header.node_id = cfg_.node_id;
+    header.cycle_id = cycle_id;
+    header.payload_len = 0;
+    proto::encode_header(header, buffer);
+
+    // Несколько маленьких копий делают сам ACK устойчивым к единичной потере кадра.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        (void)socket_.send_packet(buffer, sizeof(buffer));
+    }
 }
 
 // Подготавливает слоты сборки соседей и вычисляет порядок узлов в эстафетном кольце.
@@ -351,9 +397,10 @@ bool ExchangeLoop::run_cycles(std::atomic<bool>& running) {
         ? std::min<int64_t>(static_cast<int64_t>(cfg_.spin_window_us) * 1000LL, period_ns)
         : 0LL;
     const int64_t budget_ns = static_cast<int64_t>(cfg_.cycle_timeout_us) * 1000LL;
-    const int64_t wait_window_ns = (cfg_.cycle_period_us > cfg_.cycle_timeout_us + 50U)
-        ? static_cast<int64_t>(cfg_.cycle_period_us - 50U) * 1000LL
-        : std::max<int64_t>(budget_ns * 2, 500000LL);
+    // cycle_timeout_us — жесткая граница активного замера и ожидания ответа.
+    // Раньше использовалось почти полное окно периода (например, 950 мкс при бюджете 200 мкс),
+    // из-за чего цикл продолжал ждать пакеты значительно дольше заданного лимита.
+    const int64_t wait_window_ns = budget_ns;
 
     if (my_ring_idx_ == 0) {
         return run_initiator_cycles(running, period_ns, spin_ns, budget_ns, wait_window_ns);
@@ -393,7 +440,13 @@ bool ExchangeLoop::run_initiator_cycles(std::atomic<bool>& running,
         }
 
         const int64_t start_ns = now_ns();
-        const bool send_ok = socket_.send_prepared(tx_frames_);
+        bool send_ok = socket_.send_prepared(tx_frames_);
+        // Полный кадр последнего узла подтверждает, что все участники кольца
+        // получили сообщения всех предыдущих узлов, включая сообщение инициатора.
+        const uint32_t successor_id = ordered_nodes_.back();
+        const int64_t retry_interval_ns = std::max<int64_t>(1000LL, budget_ns / 3LL);
+        int64_t next_retry_ns = start_ns + retry_interval_ns;
+        uint32_t retry_count = 0;
 
         size_t complete_count = 0;
         uint64_t cycle_acc = 0;
@@ -406,7 +459,6 @@ bool ExchangeLoop::run_initiator_cycles(std::atomic<bool>& running,
 
         const int64_t budget_deadline_ns = start_ns + budget_ns;
         const int64_t wait_deadline_ns = start_ns + wait_window_ns;
-        uint32_t empty_spins = 0;
 
         while (complete_count < expected_peers) {
             const size_t processed = socket_.poll_rx(
@@ -434,17 +486,24 @@ bool ExchangeLoop::run_initiator_cycles(std::atomic<bool>& running,
 
             if (complete_count >= expected_peers) break;
 
-            if (processed == 0) {
-                cpu_relax();
-                if ((++empty_spins & 63U) == 0U) {
-                    if (now_ns() >= wait_deadline_ns ||
-                        !running.load(std::memory_order_relaxed)) {
-                        break;
-                    }
-                }
-            } else {
-                empty_spins = 0;
-                if (now_ns() >= wait_deadline_ns) break;
+            const int64_t after_poll_ns = now_ns();
+            // Полный кадр последнего узла кольца подтверждает прохождение всех предыдущих
+            // передач по эстафете. Пока этого подтверждения нет, повторяем свой набор кадров
+            // ограниченное число раз в пределах бюджета цикла.
+            if (!reassembler_.is_complete(successor_id, sequence) &&
+                retry_count < 2U && after_poll_ns >= next_retry_ns &&
+                after_poll_ns < wait_deadline_ns) {
+                send_ok = socket_.send_prepared(tx_frames_) || send_ok;
+                ++retry_count;
+                next_retry_ns = after_poll_ns + retry_interval_ns;
+            }
+
+            if (processed == 0) cpu_relax();
+            // Проверяем deadline после каждого опроса, а не раз в 64 пустых итерации:
+            // иначе 200-мкс бюджет мог незаметно превышаться на хвосте активного ожидания.
+            if (!running.load(std::memory_order_relaxed) ||
+                after_poll_ns >= wait_deadline_ns) {
+                break;
             }
         }
 
@@ -458,6 +517,11 @@ bool ExchangeLoop::run_initiator_cycles(std::atomic<bool>& running,
 
         histogram_.record(total_time_us, timed_out);
         if (csv_writer_) csv_writer_->add(sequence, total_time_us, timed_out);
+
+        // ACK отправляется уже после фиксации cycle_end_ns, поэтому не входит в замер.
+        if (complete_count == expected_peers) {
+            send_cycle_ack(sequence);
+        }
 
         if (complete_count == expected_peers) {
             incomplete_streak_ns = 0;
@@ -492,6 +556,13 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
                                        int64_t budget_ns,
                                        int64_t wait_window_ns) {
     const size_t expected_peers = peer_ids_.size();
+    const bool is_last_node = (my_ring_idx_ + 1U == ordered_nodes_.size());
+    // Для любого ведомого (кроме последнего) кадр последнего участника —
+    // групповое подтверждение приема всех предыдущих сообщений.
+    const uint32_t successor_id = is_last_node
+        ? initiator_id_
+        : ordered_nodes_.back();
+    const int64_t retry_interval_ns = std::max<int64_t>(1000LL, budget_ns / 3LL);
     const int64_t disconnect_limit_ns =
         static_cast<int64_t>(cfg_.neighbor_timeout_ms) * 1000000LL;
     const int64_t idle_step_ns = std::max<int64_t>(period_ns > 0 ? period_ns * 2 : 2000000LL, 2000000LL);
@@ -533,6 +604,7 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
                 if (static_cast<size_t>(peer_ring_idx_[pid]) < my_ring_idx_) {
                     ++predecessors_complete;
                 }
+                if (start_ns == 0) start_ns = now_ns();
             } else if (start_ns == 0 && reassembler_.has_any_fragment(pid, sequence)) {
                 start_ns = now_ns();
             }
@@ -540,18 +612,22 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
 
         bool local_tx_done = false;
         bool send_ok = true;
+        bool ack_received = false;
+        uint32_t retry_count = 0;
+        int64_t next_retry_ns = 0;
         if (predecessors_complete == my_ring_idx_) {
             processed_sink_ = cycle_acc;
             send_ok = socket_.send_prepared(tx_frames_);
             local_tx_done = true;
+            next_retry_ns = now_ns() + retry_interval_ns;
         }
 
         int64_t active_deadline_ns = (start_ns > 0) ? (start_ns + wait_window_ns) : 0;
         int64_t idle_deadline_ns = now_ns() + idle_step_ns;
         uint32_t jump_to_cycle = 0;
-        uint32_t empty_spins = 0;
 
-        while ((!local_tx_done || complete_count < expected_peers) &&
+        while ((!local_tx_done || complete_count < expected_peers ||
+                (is_last_node && !ack_received)) &&
                !peer_done &&
                jump_to_cycle == 0) {
             const size_t processed = socket_.poll_rx(
@@ -560,6 +636,11 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
 
                     proto::PacketHeader hdr;
                     if (!proto::decode_data_header_fast(pkt, pkt_len, hdr)) {
+                        if (is_last_node &&
+                            is_cycle_ack_from(pkt, pkt_len, initiator_id_, sequence)) {
+                            ack_received = true;
+                            return;
+                        }
                         if (is_done_heartbeat_from(pkt, pkt_len, initiator_id_)) {
                             peer_done = true;
                         }
@@ -613,12 +694,24 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
                 processed_sink_ = cycle_acc;
                 send_ok = socket_.send_prepared(tx_frames_);
                 local_tx_done = true;
-                if (complete_count >= expected_peers) {
-                    break;
-                }
+                next_retry_ns = now_ns() + retry_interval_ns;
             }
 
-            if (local_tx_done && complete_count >= expected_peers) {
+            const int64_t after_poll_ns = now_ns();
+            const bool successor_acknowledged = is_last_node
+                ? ack_received
+                : reassembler_.is_complete(successor_id, sequence);
+            if (local_tx_done && !successor_acknowledged &&
+                retry_count < 2U && next_retry_ns > 0 &&
+                after_poll_ns >= next_retry_ns &&
+                (active_deadline_ns == 0 || after_poll_ns < active_deadline_ns)) {
+                send_ok = socket_.send_prepared(tx_frames_) || send_ok;
+                ++retry_count;
+                next_retry_ns = after_poll_ns + retry_interval_ns;
+            }
+
+            if (local_tx_done && complete_count >= expected_peers &&
+                (!is_last_node || ack_received)) {
                 break;
             }
             if (peer_done || jump_to_cycle != 0) {
@@ -627,26 +720,25 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
 
             if (processed == 0) {
                 cpu_relax();
-                if ((++empty_spins & 63U) == 0U) {
-                    if (!running.load(std::memory_order_relaxed)) break;
-                    const int64_t t_now = now_ns();
-                    if (start_ns > 0) {
-                        if (t_now >= active_deadline_ns) break;
-                    } else if (t_now >= idle_deadline_ns) {
-                        incomplete_streak_ns += idle_step_ns;
-                        if (cfg_.stop_on_disconnect &&
-                            incomplete_streak_ns >= disconnect_limit_ns) {
-                            std::cerr << "[WARN] Neighbor timeout (" << cfg_.neighbor_timeout_ms
-                                      << " ms) exceeded waiting for cycle " << sequence
-                                      << "; stopping.\n";
-                            return false;
-                        }
-                        idle_deadline_ns = t_now + idle_step_ns;
+                if (!running.load(std::memory_order_relaxed)) break;
+
+                // after_poll_ns уже получен в этом проходе. Проверяем активный deadline
+                // сразу, чтобы не добавлять до 63 пустых spin-итераций к 200 мкс.
+                if (start_ns > 0) {
+                    if (after_poll_ns >= active_deadline_ns) break;
+                } else if (after_poll_ns >= idle_deadline_ns) {
+                    incomplete_streak_ns += idle_step_ns;
+                    if (cfg_.stop_on_disconnect &&
+                        incomplete_streak_ns >= disconnect_limit_ns) {
+                        std::cerr << "[WARN] Neighbor timeout (" << cfg_.neighbor_timeout_ms
+                                  << " ms) exceeded waiting for cycle " << sequence
+                                  << "; stopping.\n";
+                        return false;
                     }
+                    idle_deadline_ns = after_poll_ns + idle_step_ns;
                 }
-            } else {
-                empty_spins = 0;
-                if (start_ns > 0 && now_ns() >= active_deadline_ns) break;
+            } else if (start_ns > 0 && after_poll_ns >= active_deadline_ns) {
+                break;
             }
         }
 
@@ -657,12 +749,9 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
         if (jump_to_cycle > sequence) {
             const int64_t t_abort = now_ns();
             const uint32_t missed_end = std::min<uint32_t>(jump_to_cycle - 1U, cfg_.num_cycles);
+            // Ведомый узел фиксирует пропуск для контроля устойчивости, но не пишет
+            // локальное время в CSV сквозных замеров: его старт не совпадает со стартом инициатора.
             for (uint32_t missed = sequence; missed <= missed_end; ++missed) {
-                const double elapsed_us = (missed == sequence && start_ns > 0)
-                    ? (static_cast<double>(t_abort - start_ns) * 1e-3)
-                    : static_cast<double>(wait_window_ns) * 1e-3;
-                histogram_.record(elapsed_us, true);
-                if (csv_writer_) csv_writer_->add(missed, elapsed_us, true);
                 incomplete_streak_ns += (period_ns > 0) ? period_ns : wait_window_ns;
             }
             if (cfg_.stop_on_disconnect && incomplete_streak_ns >= disconnect_limit_ns) {
@@ -681,17 +770,15 @@ bool ExchangeLoop::run_follower_cycles(std::atomic<bool>& running,
 
         processed_sink_ = cycle_acc;
         const int64_t cycle_end_ns = now_ns();
-        const double total_time_us = (start_ns > 0)
-            ? (static_cast<double>(cycle_end_ns - start_ns) * 1e-3)
-            : (static_cast<double>(wait_window_ns) * 1e-3);
         const bool timed_out = (!local_tx_done) ||
                                (!send_ok) ||
                                (complete_count < expected_peers) ||
+                               (is_last_node && !ack_received) ||
                                (start_ns == 0) ||
                                ((cycle_end_ns - start_ns) > budget_ns);
 
-        histogram_.record(total_time_us, timed_out);
-        if (csv_writer_) csv_writer_->add(sequence, total_time_us, timed_out);
+        // Полную длительность круга измеряет только инициатор. Локальный интервал ведомого
+        // начинается позже (при первом принятом кадре) и не должен смешиваться с end-to-end.
 
         if (!timed_out) {
             incomplete_streak_ns = 0;

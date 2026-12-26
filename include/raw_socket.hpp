@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <utility>
 #include <vector>
+#include <time.h>
 
 // Выполняет процессорную паузу (PAUSE/YIELD) внутри циклов активного ожидания.
 inline void cpu_relax() noexcept {
@@ -84,53 +85,66 @@ public:
     // Возвращает true, если активно zero-syscall кольцо приема TPACKET_V2.
     bool rx_ring_enabled() const noexcept { return rx_ring_enabled_; }
 
-    // Отправляет пачку подготовленных Ethernet-кадров одним неблокирующим вызовом sendmmsg.
+    // Отправляет все кадры. Кратковременные EAGAIN/ENOBUFS пережидаются в пределах 25 мкс,
+    // а уже отправленная часть sendmmsg не дублируется при повторе.
     inline bool send_prepared(PreparedTxFrames& prepared) noexcept {
-        if (sock_fd_ < 0 || prepared.count == 0) return false;
-
-        if (prepared.count == 1) {
-            for (int retry = 0; retry < 8; ++retry) {
-                const ssize_t sent = ::send(sock_fd_, prepared.frame_ptr(0),
-                                            prepared.lengths[0], MSG_DONTWAIT);
-                if (sent == static_cast<ssize_t>(prepared.lengths[0])) return true;
-                if (sent < 0 && errno == EINTR) continue;
-                if (sent < 0 && (errno == EAGAIN || errno == ENOBUFS)) {
-                    cpu_relax();
-                    continue;
-                }
-                return false;
-            }
+        if (sock_fd_ < 0 || prepared.count == 0) {
+            ++tx_errors_;
             return false;
         }
 
-        if (use_mmsg_) {
-            size_t sent_total = 0;
-            int retries = 0;
-            while (sent_total < prepared.count) {
-                const auto rem = static_cast<unsigned int>(prepared.count - sent_total);
-                const int res = ::sendmmsg(sock_fd_, &prepared.msgs[sent_total], rem, MSG_DONTWAIT);
-                if (res > 0) {
-                    sent_total += static_cast<size_t>(res);
-                    continue;
-                }
-                if (res < 0 && errno == EINTR) continue;
-                if (res < 0 && (errno == EAGAIN || errno == ENOBUFS) && retries < 8) {
-                    ++retries;
-                    cpu_relax();
-                    continue;
-                }
+        constexpr int64_t kTxRetryBudgetNs = 25000LL;
+        const int64_t retry_deadline_ns = monotonic_now_ns() + kTxRetryBudgetNs;
+        const auto transient_error = [](int e) noexcept {
+            return e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS;
+        };
+        const auto retry_or_fail = [&](int error_code) noexcept {
+            if (error_code == EINTR) return true;
+            if (!transient_error(error_code) || monotonic_now_ns() >= retry_deadline_ns) {
+                ++tx_errors_;
                 return false;
+            }
+            ++tx_retries_;
+            cpu_relax();
+            return true;
+        };
+
+        if (prepared.count == 1 || !use_mmsg_) {
+            for (size_t i = 0; i < prepared.count; ++i) {
+                for (;;) {
+                    const ssize_t sent = ::send(sock_fd_, prepared.frame_ptr(i),
+                                                prepared.lengths[i], MSG_DONTWAIT);
+                    if (sent == static_cast<ssize_t>(prepared.lengths[i])) break;
+                    if (sent < 0 && retry_or_fail(errno)) continue;
+                    if (sent >= 0) ++tx_errors_; // Ethernet frames must be sent atomically.
+                    return false;
+                }
             }
             return true;
         }
 
-        for (size_t i = 0; i < prepared.count; ++i) {
-            const ssize_t sent = ::send(sock_fd_, prepared.frame_ptr(i),
-                                        prepared.lengths[i], MSG_DONTWAIT);
-            if (sent != static_cast<ssize_t>(prepared.lengths[i])) return false;
+        size_t sent_total = 0;
+        while (sent_total < prepared.count) {
+            const auto remaining = static_cast<unsigned int>(prepared.count - sent_total);
+            const int res = ::sendmmsg(
+                sock_fd_, &prepared.msgs[sent_total], remaining, MSG_DONTWAIT);
+            if (res > 0) {
+                sent_total += static_cast<size_t>(res);
+                continue;
+            }
+            if (res < 0 && retry_or_fail(errno)) continue;
+            if (res == 0) {
+                if (retry_or_fail(EAGAIN)) continue;
+            }
+            return false;
         }
         return true;
     }
+
+    // Счетчики помогают отличить кратковременное переполнение TX-очереди от потерь RX-кольца.
+    uint64_t tx_retry_count() const noexcept { return tx_retries_; }
+    uint64_t tx_error_count() const noexcept { return tx_errors_; }
+    uint32_t read_rx_drop_count() noexcept;
 
     // Читает принятые кадры из mmap-кольца TPACKET_V2 без системных вызовов (либо через fallback).
     template <typename Handler>
@@ -171,6 +185,12 @@ public:
     }
 
 private:
+    static inline int64_t monotonic_now_ns() noexcept {
+        timespec ts{};
+        (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    }
+
     // Определяет индекс сетевого интерфейса и считывает его аппаратный MAC-адрес.
     bool resolve_interface(const AppConfig& cfg, std::string& error_msg);
     // Выделяет и отображает в память процесса приемное кольцо PACKET_RX_RING (TPACKET_V2).
@@ -242,6 +262,8 @@ private:
     alignas(64) std::array<uint8_t, 256> small_tx_buf_{};
 
     size_t fallback_stride_ = 2048;
+    uint64_t tx_retries_ = 0;
+    uint64_t tx_errors_ = 0;
     std::vector<uint8_t> fallback_slab_;
     std::vector<sockaddr_ll> fallback_addrs_;
     std::vector<mmsghdr> fallback_msgs_;

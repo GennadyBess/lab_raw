@@ -226,13 +226,21 @@ bool RawSocket::send_packet(const uint8_t* proto_data, size_t proto_len) noexcep
         frame_len = kMinEthFrameSize;
     }
 
-    for (int retry = 0; retry < 4; ++retry) {
+    constexpr int64_t kTxRetryBudgetNs = 25000LL;
+    const int64_t retry_deadline_ns = monotonic_now_ns() + kTxRetryBudgetNs;
+    for (;;) {
         const ssize_t sent = ::send(sock_fd_, small_tx_buf_.data(), frame_len, MSG_DONTWAIT);
         if (sent == static_cast<ssize_t>(frame_len)) return true;
         if (sent < 0 && errno == EINTR) continue;
-        break;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) &&
+            monotonic_now_ns() < retry_deadline_ns) {
+            ++tx_retries_;
+            cpu_relax();
+            continue;
+        }
+        ++tx_errors_;
+        return false;
     }
-    return false;
 }
 
 // Проверяет готовность кадра в кольце или блокируется в epoll_wait на время timeout_ms.
@@ -251,6 +259,18 @@ bool RawSocket::wait_readable(int timeout_ms) noexcept {
         if (result < 0 && errno == EINTR) continue;
         return result > 0 && (event.events & EPOLLIN) != 0;
     }
+}
+
+// Считывает и сбрасывает счетчик потерь сокета AF_PACKET (PACKET_STATISTICS).
+uint32_t RawSocket::read_rx_drop_count() noexcept {
+    if (sock_fd_ < 0) return 0;
+
+    tpacket_stats stats{};
+    socklen_t length = sizeof(stats);
+    if (::getsockopt(sock_fd_, SOL_PACKET, PACKET_STATISTICS, &stats, &length) == 0) {
+        return stats.tp_drops;
+    }
+    return 0;
 }
 
 // Находит сетевой адаптер по имени или IP, получает его ifindex и MAC-адрес через ioctl.
@@ -346,7 +366,9 @@ void RawSocket::setup_rx_ring() noexcept {
     while (block_sz < frame_sz * 4U) {
         block_sz <<= 1U;
     }
-    constexpr size_t block_nr = 16U;
+    // До 1024 кадров для серии из многих узлов; это снижает вероятность переполнения
+    // RX-кольца при коротком всплеске широковещательных DATA_FRAG.
+    constexpr size_t block_nr = 64U;
     const size_t frame_nr = (block_sz / frame_sz) * block_nr;
 
     tpacket_req req{};

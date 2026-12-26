@@ -26,10 +26,12 @@ private:
     using SteadyClock = std::chrono::steady_clock;
 
     static constexpr size_t kRxBatchSize = 64;
-    static constexpr size_t kHotRxBatchSize = 32;
+    static constexpr size_t kHotRxBatchSize = 16;
 
     // Отправляет широковещательный служебный кадр HEARTBEAT с текущим состоянием узла.
     void send_heartbeat(proto::NodeState state, uint32_t cycle_id) noexcept;
+    // Отправляет подтверждение завершенного круга последнему узлу кольца.
+    void send_cycle_ack(uint32_t cycle_id) noexcept;
 
     // Выделяет буферы сборки для соседей и строит упорядоченное эстафетное кольцо по node_id.
     bool prepare_peer_buffers();
